@@ -97,16 +97,16 @@ loilonote courses --refresh
 
 ```bash
 # 資料箱をキーワード検索
-loilonote materials-search "古文単語"
+loilonote materials-search "英単語"
 
 # 検索して最初の一致を開き、本文テキストを取得
-loilonote materials-search "古文単語" --open
+loilonote materials-search "英単語" --open
 
 # 資料名を指定して開き、本文テキストを取得
-loilonote materials-get "古典文法 ２学期小テスト計画"
+loilonote materials-get "英単語テスト"
 
 # 指定パス内の資料・フォルダ一覧を取得
-loilonote materials --path "学内共有/81期 国語科/１年次"
+loilonote materials --path "学内共有/一年"
 
 # 資料箱のフォルダ構造を再帰的にツリー表示
 loilonote materials-tree --depth 3
