@@ -20,6 +20,19 @@ except Exception:
 import click
 from playwright.sync_api import TimeoutError as PWTimeout
 
+try:
+    import fitz  # PyMuPDF
+    _HAS_PYMUPDF = True
+except Exception:
+    _HAS_PYMUPDF = False
+
+try:
+    import pytesseract
+    from PIL import Image as _PILImage
+    _HAS_TESSERACT = True
+except Exception:
+    _HAS_TESSERACT = False
+
 import logging
 from . import browser, selectors
 from .browser import retry
@@ -444,6 +457,86 @@ def note(ctx, url):
     close(ctx.obj, pw, br, ctxb, page)
 
 
+# ---------- timeline ----------
+@cli.command()
+@click.argument("url")
+@click.option("--limit", type=int, default=0, help="Max timeline items to return (0 = all).")
+@click.pass_context
+def timeline(ctx, url, limit):
+    """Get timeline/feed content of a course (posts, announcements, etc.)."""
+    pw, br, ctxb, page = browser.new_page(headless=not ctx.obj["headed"], slow_mo=ctx.obj["slow"], block_resources=ctx.obj.get("block_resources", True))
+
+    # Navigate to the timeline tab
+    if "tab=" in url:
+        url = url.split("tab=")[0] + "tab=timeline"
+    elif "?" in url:
+        url = url + "&tab=timeline"
+    else:
+        url = url + "?tab=timeline"
+
+    goto(page, url, wait=10000, timeout=ctx.obj["timeout"])
+    try:
+        page.wait_for_load_state("networkidle", timeout=10000)
+    except PWTimeout:
+        pass
+    time.sleep(2)
+
+    # Try to find timeline items via selectors
+    items = []
+    try:
+        els = page.query_selector_all(selectors.TIMELINE_ROW)
+        for el in els:
+            try:
+                author = ""
+                a_el = el.query_selector(selectors.TIMELINE_DISPLAY_NAME)
+                if a_el:
+                    author = a_el.inner_text().strip()
+
+                date = ""
+                d_el = el.query_selector(selectors.TIMELINE_DATE)
+                if d_el:
+                    date = d_el.inner_text().strip()
+
+                recipients = ""
+                desc_el = el.query_selector(selectors.TIMELINE_DESC)
+                if desc_el:
+                    recipients = " ".join(desc_el.inner_text().split()).replace(" ,", ",")
+
+                summary = ""
+                entry_el = el.query_selector(selectors.TIMELINE_ENTRY)
+                if entry_el:
+                    summary = entry_el.get_attribute("aria-label") or ""
+
+                if author or date or recipients:
+                    items.append({
+                        "author": author,
+                        "date": date,
+                        "recipients": recipients,
+                        "summary": summary,
+                    })
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # If no structured items found, fall back to full page text
+    if not items:
+        text = page.inner_text("body")
+        html_path, png_path = maybe_dump(ctx, page, "timeline")
+        emit(ctx, {"ok": True, "url": page.url, "text": text[:8000], "length": len(text),
+                   "dump_html": html_path, "dump_png": png_path})
+        close(ctx.obj, pw, br, ctxb, page)
+        return
+
+    if limit and limit > 0:
+        items = items[:limit]
+
+    html_path, png_path = maybe_dump(ctx, page, "timeline")
+    emit(ctx, {"ok": True, "url": page.url, "count": len(items), "items": items,
+               "dump_html": html_path, "dump_png": png_path})
+    close(ctx.obj, pw, br, ctxb, page)
+
+
 # ---------- note-text (extract text from note by ID) ----------
 @cli.command("note-text")
 @click.argument("note_id")
@@ -576,6 +669,138 @@ def notes_search(ctx, query, course_url):
             pass
     emit(ctx, {"ok": True, "query": query, "count": len(results), "matches": results})
     close(ctx.obj, pw, br, ctxb, page)
+
+
+# ---------- notes-search-full (full-text search across note contents) ----------
+NOTE_TEXT_CACHE = Path(os.path.expanduser("~")) / ".loilonote" / "note_text_cache.json"
+
+
+def _load_note_text_cache():
+    if NOTE_TEXT_CACHE.exists():
+        try:
+            return json.loads(NOTE_TEXT_CACHE.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def _save_note_text_cache(cache):
+    NOTE_TEXT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    NOTE_TEXT_CACHE.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@cli.command("notes-search-full")
+@click.argument("query")
+@click.option("--refresh", is_flag=True, help="Re-download and re-index all notes.")
+@click.pass_context
+def notes_search_full(ctx, query, refresh):
+    """Full-text search across note contents (downloads notes, caches text)."""
+    if not browser.has_state():
+        fail(ctx, "no session; run login first", 2)
+    courses = load_courses()
+    if not courses:
+        fail(ctx, "no cached courses; run `courses` first", 2)
+    token = get_auth_token(ctx)
+    if not token:
+        fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
+
+    cache = _load_note_text_cache() if not refresh else {}
+    pw, br, ctxb, page = browser.new_page(headless=not ctx.obj["headed"], slow_mo=ctx.obj["slow"], block_resources=ctx.obj.get("block_resources", True))
+
+    results = []
+    for c in courses:
+        url = c.get("url")
+        if not url:
+            continue
+        try:
+            goto(page, url, wait=6000, timeout=ctx.obj["timeout"], wait_selector=selectors.NOTE_CARD)
+            time.sleep(1)
+            for card in page.query_selector_all(selectors.NOTE_CARD):
+                nid = None
+                try:
+                    labelled = card.get_attribute("aria-labelledby") or ""
+                    if labelled.startswith("notes-"):
+                        nid = labelled.split("-")[1]
+                except Exception:
+                    pass
+                if not nid:
+                    continue
+                title = ""
+                try:
+                    t = card.query_selector(selectors.NOTE_TITLE)
+                    title = t.inner_text().strip() if t else ""
+                except Exception:
+                    title = ""
+                # Get text from cache or download
+                text = cache.get(nid)
+                if text is None or refresh:
+                    try:
+                        data = fetch_note_zip(nid, token)
+                        parsed = parse_note_zip(data)
+                        text = "\n".join(parsed["texts"])
+                        cache[nid] = text
+                    except Exception:
+                        text = ""
+                        cache[nid] = text
+                if query.lower() in (text or "").lower() or query.lower() in title.lower():
+                    results.append({"course": c.get("name"), "note_id": nid, "title": title, "snippet": (text or "")[:200]})
+        except Exception:
+            pass
+
+    _save_note_text_cache(cache)
+    close(ctx.obj, pw, br, ctxb, page)
+    emit(ctx, {"ok": True, "query": query, "count": len(results), "matches": results})
+
+
+# ---------- pdf-text (extract text from a local PDF) ----------
+@cli.command("pdf-text")
+@click.argument("file", type=click.Path(exists=True))
+@click.pass_context
+def pdf_text(ctx, file):
+    """Extract text from a local PDF file (text-based PDFs only)."""
+    if not _HAS_PYMUPDF:
+        fail(ctx, "PyMuPDF not installed; run: pip install pymupdf")
+    p = Path(file)
+    try:
+        doc = fitz.open(str(p))
+        texts = []
+        for page in doc:
+            texts.append(page.get_text())
+        doc.close()
+        full = "\n".join(texts)
+        emit(ctx, {"ok": True, "file": str(p), "length": len(full), "text": full[:20000]})
+    except Exception as e:
+        fail(ctx, f"failed to extract text: {e}")
+
+
+# ---------- pdf-ocr (OCR a PDF using Tesseract if available) ----------
+@cli.command("pdf-ocr")
+@click.argument("file", type=click.Path(exists=True))
+@click.option("--lang", default="jpn", help="Tesseract language (default: jpn).")
+@click.pass_context
+def pdf_ocr(ctx, file, lang):
+    """OCR a (possibly scanned) PDF using Tesseract. Requires tesseract installed."""
+    if not _HAS_TESSERACT:
+        fail(ctx, "pytesseract/Pillow not installed; run: pip install pytesseract Pillow")
+    if not _HAS_PYMUPDF:
+        fail(ctx, "PyMuPDF not installed; run: pip install pymupdf")
+    p = Path(file)
+    try:
+        doc = fitz.open(str(p))
+        texts = []
+        for i, page in enumerate(doc):
+            pix = page.get_pixmap(dpi=200)
+            img = _PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            try:
+                t = pytesseract.image_to_string(img, lang=lang)
+            except Exception as e:
+                t = f"[OCR error on page {i+1}: {e}]"
+            texts.append(f"--- page {i+1} ---\n{t}")
+        doc.close()
+        full = "\n".join(texts)
+        emit(ctx, {"ok": True, "file": str(p), "pages": len(texts), "text": full[:30000]})
+    except Exception as e:
+        fail(ctx, f"OCR failed: {e}")
 
 
 # ---------- materials ----------

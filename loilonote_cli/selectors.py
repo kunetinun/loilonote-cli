@@ -16,6 +16,16 @@ TAB_STANDARD_NOTE = "[id*='standardNoteList']"
 TAB_SUBMISSION = "[id*='submissionBox']"
 TAB_TIMELINE = "[id*='timeline']"
 
+# Timeline (タイムライン)
+TIMELINE_CONTAINER = "[class*='timelineBody'], [class*='timeline']"
+TIMELINE_ROW = "[class*='timelineRow']"
+TIMELINE_ENTRY = "[class*='timelineEntry']"
+TIMELINE_DISPLAY_NAME = "[class*='timelineDisplayName']"
+TIMELINE_DATE = "[class*='timelineDate']"
+TIMELINE_DESC = "[class*='timelineEntryDesc']"
+TIMELINE_SHARED_PRIMARY = "[class*='timelineSharedPrimary']"
+TIMELINE_SHARED_SECONDARY = "[class*='timelineSharedSecondary']"
+
 # Editor / toolbar
 EDITOR_LEFT_TOOLBAR = ".menuWrapper, [class*='menuWrapper']"
 CLOSE_BUTTON = "button[class*='close'], .closeButton, [aria-label*='close'], [aria-label*='閉じる']"

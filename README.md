@@ -9,7 +9,8 @@ LoiLoNote School（ロイロノート・スクール）の Web UI および内�
 
 - **セッション管理** — 一度手動でログインすればセッション（`state.json`）を保存・再利用可能
 - **コース一覧・キャッシュ** — 所属コースと URL を一覧取得し、ローカルにキャッシュして高速再利用
-- **ノート管理** — コース内のノート一覧取得、横断検索、本文テキストの抽出、内部構造解析、ZIP ダウンロード
+- **ノート管理** — コース内のノート一覧取得、横断検索、本文テキストの抽出
+- **タイムライン** — 投稿・共有の履歴を取得（著者・日時・共有先）、内部構造解析、ZIP ダウンロード
 - **資料検索・閲覧** — 資料箱のキーワード検索、テキスト抽出、フォルダ指定・ツリー構造の取得
 - **提出・送信** — 提出箱一覧の取得、提出箱へのファイルアップロード、個人宛てファイル送信
 - **資料箱アップロード** — コマンドによる単発アップロード、およびフォルダ監視による自動アップロード（`loilonote_auto_upload.py`）
@@ -129,6 +130,10 @@ loilonote notes-search "単語"
 
 # ノート・ページのテキストを取得
 loilonote note "https://loilonote.app/_/12345?tab=standardNoteList"
+
+# タイムライン（投稿・共有の履歴）を取得
+loilonote timeline "https://loilonote.app/_/12345?tab=standardNoteList"
+loilonote timeline "https://loilonote.app/_/12345?tab=standardNoteList" --limit 10
 
 # ノート ID を指定してテキストを抽出（ZIP 内部を解析）
 loilonote note-text 1458859786
