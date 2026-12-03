@@ -135,10 +135,31 @@ loilonote note "https://loilonote.app/_/12345?tab=standardNoteList"
 loilonote timeline "https://loilonote.app/_/12345?tab=standardNoteList"
 loilonote timeline "https://loilonote.app/_/12345?tab=standardNoteList" --limit 10
 
-# ノート ID を指定してテキストを抽出（ZIP 内部を解析）
+# タイムライン共有ノートを一括抽出（並列DL+キャッシュ、複数コース対応）
+loilonote timeline-extract "https://loilonote.app/_/12345?tab=standardNoteList" --limit 50 --workers 8
+loilonote timeline-extract --all-courses --teachers-only --query 考査 --query 期末 --query-mode any --progress
+loilonote timeline-extract --all-courses --include-submissions --fetch-count 50 --no-text --fields timestamp,author,document_id,text_count
+loilonote timeline-extract --all-courses --query 提出 --max-results 100 --max-per-course 10 --output out.json --format json
+loilonote timeline-extract --all-courses --query 提出 --format ndjson --progress --progress-mode compact
+
+# timeline-extract 出力メモ
+# - errors[] は機械処理向けの正規エラー配列（type, course_id, course_name, document_id?, message）
+# - per_course は表示用（ok,total_entries,selected,error_count）。エラー詳細は errors[] を参照
+# - --fields は item キーを投影。+field/-field でデフォルト集合に追加/除去。未知キーはstderr警告
+# - --no-text 指定時は +text を指定しても text は出力されない（warning）
+# - --output でファイル保存、--format ndjson で1行1アイテム+summary行（--human は無視）
+# - PDFフレームの添付アセット（content.asset のPDF）もデフォルトでダウンロードしてテキスト抽出します（--no-asset-pdfs で無効化）
+# - 旧形式のdocキャッシュは asset_pdfs_extracted が無い場合、次回実行時に自動で再取得してPDFテキストを補完します
+
+# ドキュメントキャッシュ管理
+loilonote cache-stats
+loilonote cache-prune --older-than-days 30 --dry-run
+loilonote cache-prune --max-mb 500
+
+# ノート ID を指定してテキストを抽出（ZIP 内部を解析、PDF添付アセットも抽出）
 loilonote note-text 1458859786
 
-# ノート ID を指定して内部構造を解析（カード・ガジェット・フレーム）
+# ノート ID を指定して内部構造を解析（カード・ガジェット・フレーム・PDF添付アセット）
 loilonote note-inspect 1458859786
 
 # ノートを ZIP ファイルとしてダウンロード

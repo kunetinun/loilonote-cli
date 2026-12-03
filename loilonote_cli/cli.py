@@ -8,7 +8,7 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 try:
@@ -16,6 +16,15 @@ try:
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
     pass
+
+# On Windows, force the console to UTF-8 so course/note names are not garbled.
+if sys.platform == "win32":
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        ctypes.windll.kernel32.SetConsoleCP(65001)
+    except Exception:
+        pass
 
 import click
 from playwright.sync_api import TimeoutError as PWTimeout
@@ -205,13 +214,23 @@ def parse_note_zip(data):
 
     frames = []
     if body and isinstance(body, dict):
-        frames = body.get("data", {}).get("frames", [])
+        root = body.get("entire_body", body)
+        if isinstance(root, dict):
+            frames = root.get("data", {}).get("frames", [])
+            if not frames and isinstance(root.get("frames"), list):
+                frames = root.get("frames", [])
 
     frame_types = list(dict.fromkeys(f.get("type") for f in frames if f.get("type")))
 
     # Extract text
     texts = []
     for frame in frames:
+        # Asset descriptions (e.g. shared PDF cards)
+        content = frame.get("content", {}) if isinstance(frame.get("content"), dict) else {}
+        asset = content.get("asset", {}) if isinstance(content.get("asset"), dict) else {}
+        desc = asset.get("description")
+        if isinstance(desc, str) and desc.strip():
+            texts.append(desc.strip())
         gadgets = frame.get("gadgets", {})
         if not isinstance(gadgets, dict):
             continue
@@ -226,27 +245,50 @@ def parse_note_zip(data):
 
     # Extract assets (remote_id references)
     assets = []
+    seen_rids = set()
     for frame in frames:
+        content = frame.get("content", {}) if isinstance(frame.get("content"), dict) else {}
+        # content.asset (e.g. PDF/image frames)
+        casset = content.get("asset", {}) if isinstance(content.get("asset"), dict) else {}
+        rid = casset.get("remote_id")
+        if rid and rid not in seen_rids:
+            seen_rids.add(rid)
+            assets.append({
+                "frame_id": frame.get("id"),
+                "frame_type": frame.get("type"),
+                "remote_id": rid,
+                "extension": casset.get("extension"),
+                "description": casset.get("description"),
+                "source": "content.asset",
+            })
         gadgets = frame.get("gadgets", {})
         if not isinstance(gadgets, dict):
             continue
         drawn = gadgets.get("drawn")
         if isinstance(drawn, dict):
             asset = drawn.get("asset", {})
-            if isinstance(asset, dict) and asset.get("remote_id"):
+            if isinstance(asset, dict) and asset.get("remote_id") and asset["remote_id"] not in seen_rids:
+                seen_rids.add(asset["remote_id"])
                 assets.append({
                     "frame_id": frame.get("id"),
                     "frame_type": frame.get("type"),
                     "remote_id": asset["remote_id"],
+                    "extension": asset.get("extension"),
+                    "description": asset.get("description"),
+                    "source": "drawn.asset",
                 })
         bgm = gadgets.get("bgm")
         if isinstance(bgm, dict):
             img = bgm.get("image", {})
-            if isinstance(img, dict) and img.get("remote_id"):
+            if isinstance(img, dict) and img.get("remote_id") and img["remote_id"] not in seen_rids:
+                seen_rids.add(img["remote_id"])
                 assets.append({
                     "frame_id": frame.get("id"),
                     "frame_type": f"{frame.get('type')}-bg",
                     "remote_id": img["remote_id"],
+                    "extension": img.get("extension"),
+                    "description": img.get("description"),
+                    "source": "bgm.image",
                 })
 
     return {
@@ -259,6 +301,78 @@ def parse_note_zip(data):
         "texts": texts,
         "assets": assets,
     }
+
+
+def fetch_asset_bytes(remote_id, token, timeout=60):
+    """Download an asset by remote_id. Returns bytes."""
+    url = f"https://n.loilo.tv/api/assets/{urllib.parse.quote(str(remote_id))}?auth_token={urllib.parse.quote(token)}"
+    req = urllib.request.Request(url)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def extract_pdf_text_bytes(data):
+    """Extract text from PDF bytes using PyMuPDF. Returns string."""
+    try:
+        import pymupdf as fitz  # type: ignore
+    except Exception:
+        import fitz  # type: ignore
+    doc = fitz.open(stream=data, filetype="pdf")
+    try:
+        parts = []
+        for page in doc:
+            t = page.get_text("text") or ""
+            if t.strip():
+                parts.append(t)
+        return "\n".join(parts).strip()
+    finally:
+        doc.close()
+
+
+def enrich_texts_with_asset_pdfs(parsed, token, timeout=60, asset_cache_dir=None):
+    """Download PDF assets referenced by frames and append extracted text. Mutates parsed['texts']."""
+    assets = parsed.get("assets") or []
+    texts = parsed.get("texts") if isinstance(parsed.get("texts"), list) else []
+    seen = set(t.strip() for t in texts if isinstance(t, str))
+    extra = []
+    for a in assets:
+        rid = a.get("remote_id")
+        if not rid:
+            continue
+        ext = (a.get("extension") or "").lower()
+        ftype = (a.get("frame_type") or "").lower()
+        if ext != ".pdf" and ftype != "pdf":
+            continue
+        cache_path = None
+        if asset_cache_dir:
+            cache_path = Path(asset_cache_dir) / f"asset_{rid}.txt"
+            if cache_path.exists():
+                try:
+                    t = cache_path.read_text(encoding="utf-8")
+                    if t.strip() and t.strip() not in seen:
+                        seen.add(t.strip())
+                        extra.append(t)
+                    continue
+                except Exception:
+                    pass
+        try:
+            data = fetch_asset_bytes(rid, token, timeout=timeout)
+            t = extract_pdf_text_bytes(data)
+        except Exception:
+            continue
+        if cache_path:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(t or "", encoding="utf-8")
+            except Exception:
+                pass
+        if t and t.strip() and t.strip() not in seen:
+            seen.add(t.strip())
+            extra.append(t)
+    if extra:
+        parsed["texts"] = texts + extra
+        parsed["asset_pdf_texts"] = extra
+    return parsed
 
 
 @click.group()
@@ -365,49 +479,59 @@ def courses(ctx, refresh, limit):
             cached = cached[:limit]
         emit(ctx, {"ok": True, "count": len(cached), "courses": cached, "cached": True})
         return
-    pw, br, ctxb, page = browser.new_page(headless=not ctx.obj["headed"], slow_mo=ctx.obj["slow"], block_resources=ctx.obj.get("block_resources", True))
-    goto(page, browser.BASE_URL, wait=10000, timeout=ctx.obj["timeout"], wait_selector=selectors.COURSE_ITEM)
-    items = page.query_selector_all(selectors.COURSE_ITEM)
-    labels = []
-    seen = set()
-    for c in items:
-        try:
-            lab = c.get_attribute("aria-label") or c.inner_text().strip()
-        except Exception:
-            lab = None
-        if lab and lab not in seen:
-            seen.add(lab); labels.append(lab)
-    if limit:
-        labels = labels[:limit]
-    results = []
-    for lab in labels:
-        try:
-            goto(page, browser.BASE_URL, wait=10000, timeout=ctx.obj["timeout"], wait_selector=selectors.COURSE_ITEM)
-            time.sleep(0.3)
-            el = None
-            for cc in page.query_selector_all(selectors.COURSE_ITEM):
-                if (cc.get_attribute("aria-label") or "").strip() == lab.strip():
-                    el = cc; break
-            if not el:
-                results.append({"name": lab, "url": None, "error": "not found"})
-                continue
-            el.scroll_into_view_if_needed()
-            time.sleep(0.5)
-            el.click()
-            for _ in range(30):
-                time.sleep(0.5)
-                if "/_/" in page.url and "tab=" in page.url and page.url != browser.BASE_URL:
-                    break
+
+    if not browser.has_state():
+        fail(ctx, "no session; run login first", 2)
+    token = get_auth_token(ctx)
+    if not token:
+        fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
+
+    def _fetch(tok):
+        u = f"https://n.loilo.tv/api/courses/v3?auth_token={urllib.parse.quote(tok)}"
+        with urllib.request.urlopen(u, timeout=ctx.obj["timeout"]) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        data = _fetch(token)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
             try:
-                page.wait_for_load_state("networkidle", timeout=8000)
-            except PWTimeout:
+                AUTH_TOKEN_FILE.unlink(missing_ok=True)
+            except Exception:
                 pass
-            results.append({"name": lab, "url": page.url})
-        except Exception as e:
-            results.append({"name": lab, "url": None, "error": str(e)})
+            token = get_auth_token(ctx)
+            if not token:
+                fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
+            try:
+                data = _fetch(token)
+            except Exception as e2:
+                fail(ctx, f"failed to fetch courses: {e2}", 2)
+        else:
+            fail(ctx, f"failed to fetch courses: {e}", 2)
+    except Exception as e:
+        fail(ctx, f"failed to fetch courses: {e}", 2)
+
+    results = []
+    seen = set()
+    if isinstance(data, list):
+        for group in data:
+            for c in (group.get("courses") or []):
+                cid = c.get("course_id")
+                name = c.get("name")
+                if cid is None or name in seen:
+                    continue
+                seen.add(name)
+                results.append({
+                    "name": name,
+                    "url": f"https://loilonote.app/_/{cid}?tab=standardNoteList",
+                    "course_id": cid,
+                    "user_group_name": group.get("user_group_name"),
+                })
+    if limit and limit > 0:
+        results = results[:limit]
+
     save_courses(results)
     emit(ctx, {"ok": True, "count": len(results), "courses": results, "cached": False})
-    close(ctx.obj, pw, br, ctxb, page)
 
 
 # ---------- notes ----------
@@ -416,31 +540,57 @@ def courses(ctx, refresh, limit):
 @click.pass_context
 def notes(ctx, url):
     """List notes in a course (structured JSON)."""
-    pw, br, ctxb, page = browser.new_page(headless=not ctx.obj["headed"], slow_mo=ctx.obj["slow"], block_resources=ctx.obj.get("block_resources", True))
-    goto(page, url, wait=10000, timeout=ctx.obj["timeout"], wait_selector=selectors.NOTE_CARD)
-    cards = page.query_selector_all(selectors.NOTE_CARD)
+    if not browser.has_state():
+        fail(ctx, "no session; run login first", 2)
+    token = get_auth_token(ctx)
+    if not token:
+        fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
+
+    import re as _re
+    m = _re.search(r"/_/(\d+)", url)
+    if not m:
+        fail(ctx, "could not extract course id from url", 2)
+    course_id = m.group(1)
+
+    def _fetch(tok):
+        u = (f"https://n.loilo.tv/api/notes/v2?course_id={course_id}"
+             f"&order_by=update_time_desc&auth_token={urllib.parse.quote(tok)}")
+        with urllib.request.urlopen(u, timeout=ctx.obj["timeout"]) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        data = _fetch(token)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            try:
+                AUTH_TOKEN_FILE.unlink(missing_ok=True)
+            except Exception:
+                pass
+            token = get_auth_token(ctx)
+            if not token:
+                fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
+            try:
+                data = _fetch(token)
+            except Exception as e2:
+                fail(ctx, f"failed to fetch notes: {e2}", 2)
+        else:
+            fail(ctx, f"failed to fetch notes: {e}", 2)
+    except Exception as e:
+        fail(ctx, f"failed to fetch notes: {e}", 2)
+
+    notes_list = data.get("notes", []) if isinstance(data, dict) else []
     result = []
-    for card in cards:
-        try:
-            t = card.query_selector(selectors.NOTE_TITLE)
-            title = t.inner_text().strip() if t else ""
-        except Exception:
-            title = ""
-        try:
-            d = card.query_selector(selectors.NOTE_DATE)
-            date = d.inner_text().strip() if d else ""
-        except Exception:
-            date = ""
-        nid = None
-        try:
-            labelled = card.get_attribute("aria-labelledby") or ""
-            if labelled.startswith("notes-"):
-                nid = labelled.split("-")[1]
-        except Exception:
-            pass
-        result.append({"id": nid, "title": title, "updated": date})
-    emit(ctx, {"ok": True, "url": page.url, "count": len(result), "notes": result})
-    close(ctx.obj, pw, br, ctxb, page)
+    for n in notes_list:
+        result.append({
+            "id": n.get("id"),
+            "title": n.get("name"),
+            "updated": n.get("updated_at"),
+            "created": n.get("created_at"),
+            "version": n.get("version"),
+            "viewer_permission": n.get("viewer_permission"),
+        })
+
+    emit(ctx, {"ok": True, "course_id": course_id, "count": len(result), "notes": result})
 
 
 @cli.command()
@@ -464,77 +614,620 @@ def note(ctx, url):
 @click.pass_context
 def timeline(ctx, url, limit):
     """Get timeline/feed content of a course (posts, announcements, etc.)."""
-    pw, br, ctxb, page = browser.new_page(headless=not ctx.obj["headed"], slow_mo=ctx.obj["slow"], block_resources=ctx.obj.get("block_resources", True))
+    if not browser.has_state():
+        fail(ctx, "no session; run login first", 2)
+    token = get_auth_token(ctx)
+    if not token:
+        fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
 
-    # Navigate to the timeline tab
-    if "tab=" in url:
-        url = url.split("tab=")[0] + "tab=timeline"
-    elif "?" in url:
-        url = url + "&tab=timeline"
-    else:
-        url = url + "?tab=timeline"
+    import re as _re
+    m = _re.search(r"/_/(\d+)", url)
+    if not m:
+        fail(ctx, "could not extract course id from url", 2)
+    course_id = m.group(1)
 
-    goto(page, url, wait=10000, timeout=ctx.obj["timeout"])
+    def _fetch(tok):
+        u = (f"https://n.loilo.tv/api/courses/{course_id}/timeline_entries"
+             f"?omit_submission_related=true&count=50&auth_token={urllib.parse.quote(tok)}")
+        with urllib.request.urlopen(u, timeout=ctx.obj["timeout"]) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     try:
-        page.wait_for_load_state("networkidle", timeout=10000)
-    except PWTimeout:
-        pass
-    time.sleep(2)
-
-    # Try to find timeline items via selectors
-    items = []
-    try:
-        els = page.query_selector_all(selectors.TIMELINE_ROW)
-        for el in els:
+        data = _fetch(token)
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
             try:
-                author = ""
-                a_el = el.query_selector(selectors.TIMELINE_DISPLAY_NAME)
-                if a_el:
-                    author = a_el.inner_text().strip()
-
-                date = ""
-                d_el = el.query_selector(selectors.TIMELINE_DATE)
-                if d_el:
-                    date = d_el.inner_text().strip()
-
-                recipients = ""
-                desc_el = el.query_selector(selectors.TIMELINE_DESC)
-                if desc_el:
-                    recipients = " ".join(desc_el.inner_text().split()).replace(" ,", ",")
-
-                summary = ""
-                entry_el = el.query_selector(selectors.TIMELINE_ENTRY)
-                if entry_el:
-                    summary = entry_el.get_attribute("aria-label") or ""
-
-                if author or date or recipients:
-                    items.append({
-                        "author": author,
-                        "date": date,
-                        "recipients": recipients,
-                        "summary": summary,
-                    })
+                AUTH_TOKEN_FILE.unlink(missing_ok=True)
             except Exception:
                 pass
-    except Exception:
-        pass
+            token = get_auth_token(ctx)
+            if not token:
+                fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
+            try:
+                data = _fetch(token)
+            except Exception as e2:
+                fail(ctx, f"failed to fetch timeline: {e2}", 2)
+        else:
+            fail(ctx, f"failed to fetch timeline: {e}", 2)
+    except Exception as e:
+        fail(ctx, f"failed to fetch timeline: {e}", 2)
 
-    # If no structured items found, fall back to full page text
-    if not items:
-        text = page.inner_text("body")
-        html_path, png_path = maybe_dump(ctx, page, "timeline")
-        emit(ctx, {"ok": True, "url": page.url, "text": text[:8000], "length": len(text),
-                   "dump_html": html_path, "dump_png": png_path})
-        close(ctx.obj, pw, br, ctxb, page)
-        return
+    entries = data.get("entries", []) if isinstance(data, dict) else []
+    items = []
+    for e in entries:
+        if e.get("type") != "share":
+            items.append({"type": e.get("type"), "timestamp": e.get("timestamp")})
+            continue
+        sh = e.get("share", {}) or {}
+        doc = sh.get("document", {}) or {}
+        author = sh.get("author", {}) or {}
+        thumbs = (sh.get("thumbnails", {}) or {}).get("document", {}) or {}
+        medium = (thumbs.get("medium") or {}).get("url")
+        small = (thumbs.get("small") or {}).get("url")
+        items.append({
+            "type": "share",
+            "timestamp": e.get("timestamp"),
+            "author": author.get("display_name"),
+            "is_teacher": author.get("is_teacher"),
+            "shared_with_count": len(sh.get("shared_with", []) or []),
+            "document_id": doc.get("id"),
+            "extension": doc.get("extension"),
+            "page_count": doc.get("page_count"),
+            "thumbnail_url": medium or small,
+            "thumbnail_small_url": small,
+        })
 
     if limit and limit > 0:
         items = items[:limit]
 
-    html_path, png_path = maybe_dump(ctx, page, "timeline")
-    emit(ctx, {"ok": True, "url": page.url, "count": len(items), "items": items,
-               "dump_html": html_path, "dump_png": png_path})
-    close(ctx.obj, pw, br, ctxb, page)
+    emit(ctx, {"ok": True, "course_id": course_id, "count": len(items), "items": items})
+
+
+# ---------- timeline-extract (bulk extract shared note text) ----------
+@cli.command("timeline-extract")
+@click.argument("urls", nargs=-1)
+@click.option("--all-courses", is_flag=True, help="Process all cached courses (run `courses` first).")
+@click.option("--limit", type=int, default=0, help="Max timeline entries selected per course before extraction (0 = all).")
+@click.option("--max-results", type=int, default=0, help="Max returned items after query/error filtering, across all courses (0 = all).")
+@click.option("--max-per-course", type=int, default=0, help="Max returned items per course after query/error filtering (0 = all).")
+@click.option("--teachers-only", is_flag=True, help="Only entries shared by teachers.")
+@click.option("--since", default=None, help="Only entries on/after this ISO date (e.g. 2026-09-01).")
+@click.option("--until", default=None, help="Only entries on/before this ISO date.")
+@click.option("--query", "queries", multiple=True, help="Filter extracted text by keyword (case-insensitive). Can be repeated.")
+@click.option("--query-mode", type=click.Choice(["any", "all"]), default="any", show_default=True, help="How multiple --query values are matched.")
+@click.option("--include-submissions", is_flag=True, help="Include submission-related timeline entries.")
+@click.option("--include-errors", is_flag=True, help="Include extraction/download errors in items (default: reported separately).")
+@click.option("--no-text", is_flag=True, help="Omit full text from items (keeps metadata and text_count). Note: takes precedence over --fields +text.")
+@click.option("--text-max-chars", type=int, default=0, help="Truncate item text to this many chars (0 = no limit).")
+@click.option("--include-asset-pdfs/--no-asset-pdfs", default=True, show_default=True, help="Download and extract text from PDF/image-asset frames (e.g. PDF attachments).")
+@click.option("--fields", default=None, help="Comma-separated item fields to return (e.g. timestamp,author,document_id,text_count). Supports +field/-field. Common: course_id,course_name,timestamp,author,is_teacher,shared_with_count,document_id,extension,text,text_count,cached")
+@click.option("--fetch-count", type=int, default=200, show_default=True, help="Timeline API count per course.")
+@click.option("--workers", type=int, default=8, show_default=True, help="Parallel download workers.")
+@click.option("--no-cache", is_flag=True, help="Do not read or write document cache.")
+@click.option("--refresh", is_flag=True, help="Ignore existing document cache and re-download (writes fresh cache unless --no-cache).")
+@click.option("--cache-ttl", type=int, default=0, show_default=True, help="Treat cached docs older than N hours as stale (0 = no TTL).")
+@click.option("--cache-max-mb", type=int, default=0, show_default=True, help="Prune oldest cache files when doc_cache exceeds N MB (0 = no limit).")
+@click.option("--output", "output_path", default=None, help="Write output to file instead of stdout (JSON or NDJSON).")
+@click.option("--format", "output_format", type=click.Choice(["json", "ndjson"]), default="json", show_default=True, help="Output format.")
+@click.option("--progress", is_flag=True, help="Print progress to stderr.")
+@click.option("--progress-mode", type=click.Choice(["verbose", "compact"]), default="verbose", show_default=True, help="Progress verbosity on stderr.")
+@click.pass_context
+def timeline_extract(ctx, urls, all_courses, limit, max_results, max_per_course, teachers_only, since, until, queries, query_mode, include_submissions, include_errors, no_text, text_max_chars, include_asset_pdfs, fields, fetch_count, workers, no_cache, refresh, cache_ttl, cache_max_mb, output_path, output_format, progress, progress_mode):
+    """Extract, filter, and export shared-note text from course timeline(s) (parallel + cached)."""
+    if not browser.has_state():
+        fail(ctx, "no session; run login first", 2)
+    token = get_auth_token(ctx)
+    if not token:
+        fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
+
+    import re as _re
+
+    # Resolve target courses
+    course_targets = []
+    if all_courses:
+        cached = load_courses()
+        if not cached:
+            fail(ctx, "no cached courses; run `courses` first", 2)
+        for c in cached:
+            cid = c.get("course_id")
+            if cid is None:
+                m = _re.search(r"/_/(\d+)", c.get("url") or "")
+                cid = m.group(1) if m else None
+            if cid is None:
+                continue
+            course_targets.append({"course_id": str(cid), "name": c.get("name"), "url": c.get("url")})
+    for u in urls:
+        m = _re.search(r"/_/(\d+)", u)
+        if not m:
+            fail(ctx, f"could not extract course id from url: {u}", 2)
+        cid = m.group(1)
+        name = None
+        for c in load_courses() or []:
+            if str(c.get("course_id")) == cid or (c.get("url") and f"/_/{cid}" in c["url"]):
+                name = c.get("name")
+                break
+        course_targets.append({"course_id": cid, "name": name, "url": u})
+
+    # Dedupe courses by id, preserving order
+    seen_cids = set()
+    deduped = []
+    for c in course_targets:
+        if c["course_id"] in seen_cids:
+            continue
+        seen_cids.add(c["course_id"])
+        deduped.append(c)
+    course_targets = deduped
+
+    if not course_targets:
+        fail(ctx, "provide course URL(s) or --all-courses", 2)
+
+    # Date filters
+    since_dt = None
+    until_dt = None
+    if since:
+        since_dt = datetime.fromisoformat(since.replace("Z", "+00:00"))
+    if until:
+        until_dt = datetime.fromisoformat(until.replace("Z", "+00:00"))
+
+    omit = "false" if include_submissions else "true"
+
+    def _fetch_timeline(tok, course_id):
+        u = (f"https://n.loilo.tv/api/courses/{course_id}/timeline_entries"
+             f"?omit_submission_related={omit}&count={int(fetch_count)}&auth_token={urllib.parse.quote(tok)}")
+        with urllib.request.urlopen(u, timeout=ctx.obj["timeout"]) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _progress(msg):
+        if progress:
+            print(msg, file=sys.stderr, flush=True)
+
+    # Collect targets across courses
+    all_targets = []  # each has course_id/course_name
+    per_course = []
+    errors = []
+    total_entries = 0
+    for idx, ct in enumerate(course_targets, 1):
+        cid = ct["course_id"]
+        cname = ct.get("name") or cid
+        if progress_mode == "verbose" or idx == 1 or idx == len(course_targets) or idx % 5 == 0:
+            _progress(f"[timeline-extract] fetch course {idx}/{len(course_targets)} {cname} ({cid})")
+        try:
+            data = _fetch_timeline(token, cid)
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                try:
+                    AUTH_TOKEN_FILE.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                token = get_auth_token(ctx)
+                if not token:
+                    fail(ctx, "could not obtain auth_token; try running `loilonote login` first", 2)
+                try:
+                    data = _fetch_timeline(token, cid)
+                except Exception as e2:
+                    msg = str(e2)
+                    per_course.append({"course_id": cid, "name": ct.get("name"), "ok": False, "total_entries": 0, "selected": 0, "error_count": 1})
+                    errors.append({"type": "timeline_fetch", "course_id": cid, "course_name": ct.get("name"), "message": msg})
+                    continue
+            else:
+                msg = str(e)
+                per_course.append({"course_id": cid, "name": ct.get("name"), "ok": False, "total_entries": 0, "selected": 0, "error_count": 1})
+                errors.append({"type": "timeline_fetch", "course_id": cid, "course_name": ct.get("name"), "message": msg})
+                continue
+        except Exception as e:
+            msg = str(e)
+            per_course.append({"course_id": cid, "name": ct.get("name"), "ok": False, "total_entries": 0, "selected": 0, "error_count": 1})
+            errors.append({"type": "timeline_fetch", "course_id": cid, "course_name": ct.get("name"), "message": msg})
+            continue
+
+        entries = data.get("entries", []) if isinstance(data, dict) else []
+        total_entries += len(entries)
+        targets = []
+        for e in entries:
+            if e.get("type") != "share":
+                continue
+            sh = e.get("share", {}) or {}
+            author = sh.get("author", {}) or {}
+            if teachers_only and not author.get("is_teacher"):
+                continue
+            ts = e.get("timestamp")
+            try:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            except Exception:
+                dt = None
+            if since_dt and (dt is None or dt < since_dt):
+                continue
+            if until_dt and (dt is None or dt > until_dt):
+                continue
+            doc = sh.get("document", {}) or {}
+            doc_id = doc.get("id")
+            if not doc_id:
+                continue
+            targets.append({
+                "course_id": cid,
+                "course_name": ct.get("name"),
+                "timestamp": ts,
+                "author": author.get("display_name"),
+                "is_teacher": author.get("is_teacher"),
+                "shared_with_count": len(sh.get("shared_with", []) or []),
+                "document_id": doc_id,
+                "extension": doc.get("extension"),
+            })
+        if limit and limit > 0:
+            targets = targets[:limit]
+        per_course.append({"course_id": cid, "name": ct.get("name"), "ok": True, "total_entries": len(entries), "selected": len(targets), "error_count": 0})
+        all_targets.extend(targets)
+
+    # Cache helpers
+    doc_cache_dir = CACHE_DIR / "doc_cache"
+    if not no_cache:
+        doc_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _cache_path(doc_id):
+        return doc_cache_dir / f"{doc_id}.json"
+
+    text_cache = {}  # doc_id -> (text, texts, cached)
+    dl_token = token  # capture for worker thread safety
+
+    def _cache_fresh(cp):
+        if not cp.exists():
+            return False
+        if cache_ttl and cache_ttl > 0:
+            age_hours = (time.time() - cp.stat().st_mtime) / 3600.0
+            if age_hours > cache_ttl:
+                return False
+        return True
+
+    asset_text_cache_dir = doc_cache_dir / "asset_texts"
+    if not no_cache:
+        try:
+            asset_text_cache_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+    def _extract_one(doc_id):
+        cp = _cache_path(doc_id)
+        if (not no_cache) and (not refresh) and _cache_fresh(cp):
+            try:
+                cached = json.loads(cp.read_text(encoding="utf-8"))
+                if include_asset_pdfs and not cached.get("asset_pdfs_extracted"):
+                    pass  # stale cache format; re-download to enrich
+                else:
+                    t, ts = cached.get("text", ""), cached.get("texts", [])
+                    return t, ts, True
+            except Exception:
+                _progress(f"[timeline-extract] cache corrupt, re-download: {doc_id}")
+        doc_url = f"https://n.loilo.tv/api/documents/{doc_id}?auth_token={urllib.parse.quote(dl_token)}"
+        with urllib.request.urlopen(doc_url, timeout=ctx.obj["timeout"]) as resp:
+            raw = resp.read()
+        parsed = parse_note_zip(raw)
+        if include_asset_pdfs:
+            try:
+                enrich_texts_with_asset_pdfs(parsed, dl_token, timeout=ctx.obj["timeout"], asset_cache_dir=asset_text_cache_dir)
+            except Exception:
+                pass
+        texts = parsed.get("texts", [])
+        text = "\n---\n".join(texts)
+        if not no_cache:
+            try:
+                cp.write_text(json.dumps({"text": text, "texts": texts, "asset_pdfs_extracted": bool(include_asset_pdfs)}, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+        return text, texts, False
+
+    # Dedupe downloads by document_id but keep all target rows
+    unique_doc_ids = list(dict.fromkeys(t["document_id"] for t in all_targets))
+    _progress(f"[timeline-extract] courses={len(course_targets)} targets={len(all_targets)} unique_docs={len(unique_doc_ids)}")
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    done_n = err_n = cache_n = dl_n = 0
+    total_n = len(unique_doc_ids)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = {ex.submit(_extract_one, did): did for did in unique_doc_ids}
+        for fut in as_completed(futs):
+            did = futs[fut]
+            try:
+                text, texts, was_cached = fut.result()
+                text_cache[did] = (text, texts, was_cached)
+                done_n += 1
+                if was_cached:
+                    cache_n += 1
+                else:
+                    dl_n += 1
+            except Exception as e:
+                text_cache[did] = ("", [], False)
+                text_cache[str(did) + "__error"] = str(e)
+                done_n += 1
+                err_n += 1
+            step = 25 if progress_mode == "verbose" else 100
+            if progress and (done_n == total_n or done_n % step == 0):
+                _progress(f"[timeline-extract] docs {done_n}/{total_n} cached={cache_n} downloaded={dl_n} errors={err_n}")
+
+    if cache_max_mb and cache_max_mb > 0 and (not no_cache) and doc_cache_dir.exists():
+        try:
+            files = []
+            total_bytes = 0
+            for p in doc_cache_dir.glob("*.json"):
+                try:
+                    st = p.stat()
+                except Exception:
+                    continue
+                files.append((st.st_mtime, st.st_size, p))
+                total_bytes += st.st_size
+            limit_bytes = cache_max_mb * 1024 * 1024
+            if total_bytes > limit_bytes:
+                files.sort(key=lambda x: x[0])  # oldest first
+                pruned = 0
+                for _, sz, p in files:
+                    if total_bytes <= limit_bytes:
+                        break
+                    try:
+                        p.unlink()
+                        total_bytes -= sz
+                        pruned += 1
+                    except Exception:
+                        pass
+                _progress(f"[timeline-extract] cache pruned {pruned} files, now ~{total_bytes // 1024}KB")
+        except Exception:
+            pass
+
+    def _matches_query(text):
+        if not queries:
+            return True
+        hay = (text or "").lower()
+        ql = [q.lower() for q in queries if q]
+        if not ql:
+            return True
+        if query_mode == "all":
+            return all(q in hay for q in ql)
+        return any(q in hay for q in ql)
+
+    results = []
+    for t in all_targets:
+        did = t["document_id"]
+        err_key = str(did) + "__error"
+        if err_key in text_cache:
+            err_msg = str(text_cache[err_key])
+            err_row = dict(t)
+            err_row["error"] = err_msg
+            err_row["type"] = "download_parse"
+            err_row["message"] = err_msg
+            errors.append(err_row)
+            if include_errors:
+                results.append(err_row)
+            continue
+        text, texts, cached = text_cache.get(did, ("", [], False))
+        if not _matches_query(text):
+            continue
+        row = dict(t)
+        if not no_text:
+            if text_max_chars and text_max_chars > 0 and len(text) > text_max_chars:
+                row["text"] = text[:text_max_chars]
+                row["text_truncated"] = True
+            else:
+                row["text"] = text
+        row["text_count"] = len(texts)
+        row["cached"] = cached
+        results.append(row)
+
+    # Sort by timestamp descending, then course
+    results.sort(key=lambda x: (x.get("timestamp") or "", str(x.get("course_id") or "")), reverse=True)
+    if max_per_course and max_per_course > 0:
+        counts = {}
+        capped = []
+        for r in results:
+            k = str(r.get("course_id") or "")
+            counts[k] = counts.get(k, 0) + 1
+            if counts[k] <= max_per_course:
+                capped.append(r)
+        results = capped
+    if max_results and max_results > 0:
+        results = results[:max_results]
+
+    if fields:
+        raw_fields = [f.strip() for f in fields.split(",") if f.strip()]
+        default_fields = ["course_id", "course_name", "timestamp", "author", "is_teacher", "shared_with_count", "document_id", "extension", "text", "text_count", "cached"]
+        if any(f.startswith("+") or f.startswith("-") for f in raw_fields):
+            sel = list(default_fields)
+            for f in raw_fields:
+                if f.startswith("+"):
+                    k = f[1:].strip()
+                    if k and k not in sel:
+                        sel.append(k)
+                elif f.startswith("-"):
+                    k = f[1:].strip()
+                    if k in sel:
+                        sel.remove(k)
+                else:
+                    if f and f not in sel:
+                        sel.append(f)
+            req_fields = sel
+        else:
+            req_fields = raw_fields
+        known = set(default_fields) | {"text_truncated", "error", "type", "message"}
+        for r in results:
+            known.update(r.keys())
+        unknown = [f for f in req_fields if f not in known]
+        if unknown:
+            print(f"[timeline-extract] warning: unknown fields ignored in output if absent: {', '.join(unknown)}", file=sys.stderr, flush=True)
+        if no_text and "text" in req_fields:
+            print("[timeline-extract] warning: --no-text is set; 'text' field will be omitted", file=sys.stderr, flush=True)
+        if req_fields:
+            results = [{k: r[k] for k in req_fields if k in r} for r in results]
+
+    # Update per-course error counts from canonical errors
+    err_counts = {}
+    for e in errors:
+        k = str(e.get("course_id") or "")
+        err_counts[k] = err_counts.get(k, 0) + 1
+    for pc in per_course:
+        k = str(pc.get("course_id") or "")
+        if k in err_counts:
+            pc["error_count"] = err_counts[k]
+            pc["ok"] = pc.get("ok", True) and err_counts[k] == 0
+
+    out = {
+        "ok": True,
+        "course_count": len(course_targets),
+        "total_entries": total_entries,
+        "processed": len(all_targets),
+        "returned": len(results),
+        "error_count": len(errors),
+        "per_course": per_course,
+        "items": results,
+    }
+    out["errors"] = errors  # canonical machine-readable errors
+    # Backward-compatible single-course fields
+    if len(course_targets) == 1:
+        out["course_id"] = course_targets[0]["course_id"]
+        out["course_name"] = course_targets[0].get("name")
+    _progress(f"[timeline-extract] done returned={len(results)} errors={len(errors)}")
+
+    if output_format == "ndjson":
+        if ctx.obj.get("human"):
+            print("[timeline-extract] note: --human is ignored for --format ndjson (machine output)", file=sys.stderr, flush=True)
+        summary = {k: v for k, v in out.items() if k != "items"}
+        summary["type"] = "summary"
+        lines = [json.dumps(r, ensure_ascii=False) for r in results]
+        lines.append(json.dumps(summary, ensure_ascii=False))
+        text_out = "\n".join(lines)
+        if output_path:
+            op = Path(output_path)
+            op.parent.mkdir(parents=True, exist_ok=True)
+            op.write_text(text_out + "\n", encoding="utf-8")
+            click.echo(json.dumps({"ok": True, "output": str(op), "format": "ndjson", "returned": len(results), "error_count": len(errors)}, ensure_ascii=False))
+        else:
+            click.echo(text_out)
+    else:
+        if output_path:
+            op = Path(output_path)
+            op.parent.mkdir(parents=True, exist_ok=True)
+            op.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            click.echo(json.dumps({"ok": True, "output": str(op), "format": "json", "returned": len(results), "error_count": len(errors)}, ensure_ascii=False))
+        else:
+            emit(ctx, out)
+
+
+# ---------- cache-stats / cache-prune ----------
+@cli.command("cache-stats")
+@click.option("--validate", is_flag=True, help="Validate each cache JSON and report corrupt files.")
+@click.pass_context
+def cache_stats(ctx, validate):
+    """Show document cache statistics."""
+    doc_cache_dir = CACHE_DIR / "doc_cache"
+    files = list(doc_cache_dir.glob("*.json")) if doc_cache_dir.exists() else []
+    total_bytes = 0
+    oldest = None
+    newest = None
+    corrupt_files = []
+    for p in files:
+        try:
+            st = p.stat()
+        except Exception:
+            continue
+        total_bytes += st.st_size
+        mt = st.st_mtime
+        oldest = mt if oldest is None or mt < oldest else oldest
+        newest = mt if newest is None or mt > newest else newest
+        if validate:
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(obj, dict) or "text" not in obj:
+                    corrupt_files.append({"file": p.name, "reason": "missing_keys"})
+            except Exception as e:
+                corrupt_files.append({"file": p.name, "reason": str(e)})
+    out = {
+        "ok": True,
+        "cache_dir": str(doc_cache_dir),
+        "files": len(files),
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 2),
+        "oldest_mtime": datetime.fromtimestamp(oldest, tz=timezone.utc).isoformat() if oldest else None,
+        "newest_mtime": datetime.fromtimestamp(newest, tz=timezone.utc).isoformat() if newest else None,
+    }
+    if validate:
+        out["corrupt_count"] = len(corrupt_files)
+        out["corrupt_files"] = corrupt_files[:50]
+    emit(ctx, out)
+
+
+@cli.command("cache-prune")
+@click.option("--max-mb", type=int, default=0, show_default=True, help="Prune oldest files until cache is <= N MB (0 = no size prune).")
+@click.option("--older-than-days", type=int, default=0, show_default=True, help="Prune files older than N days (0 = no age prune).")
+@click.option("--dry-run", is_flag=True, help="Show what would be deleted without deleting.")
+@click.pass_context
+def cache_prune(ctx, max_mb, older_than_days, dry_run):
+    """Prune document cache by age or size."""
+    doc_cache_dir = CACHE_DIR / "doc_cache"
+    files = []
+    if doc_cache_dir.exists():
+        for p in doc_cache_dir.glob("*.json"):
+            try:
+                st = p.stat()
+            except Exception:
+                continue
+            files.append({"path": p, "mtime": st.st_mtime, "size": st.st_size})
+    files.sort(key=lambda x: x["mtime"])  # oldest first
+    total_bytes = sum(f["size"] for f in files)
+    now = time.time()
+    to_delete = []
+    reasons = {}
+
+    if older_than_days and older_than_days > 0:
+        cutoff = now - older_than_days * 86400
+        for f in files:
+            if f["mtime"] < cutoff:
+                to_delete.append(f)
+                reasons[str(f["path"])] = "age"
+
+    if max_mb and max_mb > 0:
+        limit_bytes = max_mb * 1024 * 1024
+        # simulate remaining after age deletions
+        remaining = [f for f in files if f not in to_delete]
+        rem_bytes = sum(f["size"] for f in remaining)
+        if rem_bytes > limit_bytes:
+            for f in remaining:
+                if rem_bytes <= limit_bytes:
+                    break
+                to_delete.append(f)
+                reasons[str(f["path"])] = "size"
+                rem_bytes -= f["size"]
+
+    # dedupe
+    seen = set()
+    uniq = []
+    for f in to_delete:
+        k = str(f["path"])
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(f)
+    to_delete = uniq
+
+    deleted = 0
+    freed = 0
+    for f in to_delete:
+        if dry_run:
+            deleted += 1
+            freed += f["size"]
+            continue
+        try:
+            f["path"].unlink()
+            deleted += 1
+            freed += f["size"]
+        except Exception:
+            pass
+
+    emit(ctx, {
+        "ok": True,
+        "cache_dir": str(doc_cache_dir),
+        "files_before": len(files),
+        "total_bytes_before": total_bytes,
+        "deleted": deleted,
+        "freed_bytes": freed,
+        "freed_mb": round(freed / (1024 * 1024), 2),
+        "dry_run": dry_run,
+    })
 
 
 # ---------- note-text (extract text from note by ID) ----------
@@ -553,6 +1246,10 @@ def note_text(ctx, note_id):
     except Exception as e:
         fail(ctx, f"failed to download note {note_id}: {e}")
     parsed = parse_note_zip(data)
+    try:
+        enrich_texts_with_asset_pdfs(parsed, token, timeout=ctx.obj["timeout"])
+    except Exception:
+        pass
     text = "\n---\n".join(parsed["texts"])
     emit(ctx, {
         "ok": True,
@@ -580,6 +1277,10 @@ def note_inspect(ctx, note_id):
     except Exception as e:
         fail(ctx, f"failed to download note {note_id}: {e}")
     parsed = parse_note_zip(data)
+    try:
+        enrich_texts_with_asset_pdfs(parsed, token, timeout=ctx.obj["timeout"])
+    except Exception:
+        pass
     emit(ctx, {
         "ok": True,
         "note_id": note_id,
@@ -737,6 +1438,10 @@ def notes_search_full(ctx, query, refresh):
                     try:
                         data = fetch_note_zip(nid, token)
                         parsed = parse_note_zip(data)
+                        try:
+                            enrich_texts_with_asset_pdfs(parsed, token, timeout=ctx.obj["timeout"])
+                        except Exception:
+                            pass
                         text = "\n".join(parsed["texts"])
                         cache[nid] = text
                     except Exception:

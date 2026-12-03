@@ -1,2 +1,3 @@
 @echo off
-python "%~dp0loilonote.py" %*
+chcp 65001 >nul
+python -X utf8 "%~dp0loilonote.py" %*

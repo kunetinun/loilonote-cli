@@ -166,7 +166,7 @@ def upload_file_api(
             req1.add_header("Cookie", cookies)
             req1.add_header("User-Agent", ua)
             resp1 = urllib.request.urlopen(req1, timeout=60)
-            result1 = json.loads(resp1.read().decode())
+            result1 = json.loads(resp1.read().decode("utf-8"))
             generic_file_id = result1.get("id")
             if debug:
                 log(f"  Step1 OK: generic_file_id={generic_file_id}", log_file)
@@ -200,7 +200,7 @@ def upload_file_api(
             req2.add_header("Cookie", cookies)
             req2.add_header("User-Agent", ua)
             resp2 = urllib.request.urlopen(req2, timeout=60)
-            result2 = json.loads(resp2.read().decode())
+            result2 = json.loads(resp2.read().decode("utf-8"))
             asset_id = result2.get("result")
             if debug:
                 log(f"  Step2 OK: asset_id={asset_id}", log_file)
@@ -220,7 +220,7 @@ def upload_file_api(
             req3.add_header("Cookie", cookies)
             req3.add_header("User-Agent", ua)
             resp3 = urllib.request.urlopen(req3, timeout=60)
-            result3 = json.loads(resp3.read().decode())
+            result3 = json.loads(resp3.read().decode("utf-8"))
             doc_id = result3.get("id")
             if debug:
                 log(f"  Step3 OK: doc_id={doc_id}", log_file)
@@ -228,7 +228,7 @@ def upload_file_api(
             return True, f"doc_id={doc_id}"
 
         except urllib.error.HTTPError as e:
-            error_body = e.read().decode()[:300]
+            error_body = e.read().decode("utf-8")[:300]
             if e.code == 401:
                 return False, f"auth expired (401): {error_body}"
             if attempt < DEFAULT_MAX_RETRIES:
